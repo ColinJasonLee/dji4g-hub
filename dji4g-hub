@@ -1,6 +1,6 @@
 #!/bin/sh
-# dji4g-hub · 启停脚本
-# 用法：./dji4g-hub start|stop|restart|status|open|logs
+# dji4g-hub · 启停与安装脚本
+# 用法：./dji4g-hub start|stop|restart|status|open|logs|install|uninstall
 
 set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -8,6 +8,9 @@ PIDF="$DIR/.hub.pid"
 LOGF="$DIR/.hub.log"
 PORT="${DJI4G_HUB_PORT:-8787}"
 URL="http://127.0.0.1:$PORT"
+LABEL="io.github.colinjasonlee.dji4g-hub"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
 
 alive() {
   [ -f "$PIDF" ] || return 1
@@ -58,15 +61,80 @@ stop() {
   rm -f "$PIDF"
 }
 
+wait_ready() {
+  i=0
+  while [ $i -lt 40 ]; do
+    if curl -s --max-time 1 "$URL/api/status" >/dev/null 2>&1; then return 0; fi
+    i=$((i + 1))
+    sleep 0.25
+  done
+  return 1
+}
+
+# 写入 LaunchAgent：登录即启动、异常退出自动拉起。
+# 用 python3 写 plist，路径里有空格或 & 也不会把 XML 弄坏。
+install_service() {
+  if alive; then stop >/dev/null 2>&1; fi
+  if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "端口 $PORT 已被别的进程占用，先处理它再安装。" >&2
+    return 1
+  fi
+
+  mkdir -p "$HOME/Library/LaunchAgents"
+  python3 - "$PLIST" "$DIR" "$LOGF" "$LABEL" "$PORT" <<'PY'
+import plistlib, sys
+path, workdir, log, label, port = sys.argv[1:6]
+data = {
+    "Label": label,
+    "ProgramArguments": ["/usr/bin/python3", workdir + "/hubd"],
+    "WorkingDirectory": workdir,
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "StandardOutPath": log,
+    "StandardErrorPath": log,
+    "ProcessType": "Interactive",
+    "EnvironmentVariables": {"DJI4G_HUB_PORT": port},
+}
+with open(path, "wb") as f:
+    plistlib.dump(data, f)
+PY
+
+  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap "$DOMAIN" "$PLIST" >/dev/null 2>&1; then
+    echo "launchctl bootstrap 失败，检查 $PLIST" >&2
+    return 1
+  fi
+  launchctl kickstart -k "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+
+  if wait_ready; then
+    echo "已安装开机自启 · $URL"
+    echo "  日志：$LOGF"
+    return 0
+  fi
+  echo "服务已写入，但面板没起来，看日志：$LOGF" >&2
+  return 1
+}
+
+uninstall_service() {
+  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$PLIST"
+  stop >/dev/null 2>&1 || true
+  echo "已移除开机自启（面板与 App 不受影响）"
+}
+
 status() {
   if alive; then
     echo "运行中 · pid $(cat "$PIDF") · $URL"
-    curl -s --max-time 2 "$URL/api/status" \
-      | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  状态:",d["daemon"]["state"],"| 地址:",d["net"].get("ip"),"| 路由:",d["route"].get("interface"))' 2>/dev/null
+  elif launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    echo "运行中 · launchd（$LABEL）· $URL"
+  elif lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "运行中 · 端口 ${PORT}（由其它进程托管）· $URL"
   else
     echo "未在运行"
     return 1
   fi
+  curl -s --max-time 2 "$URL/api/status" \
+    | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  状态:",d["daemon"]["state"],"| 地址:",d["net"].get("ip"),"| 路由:",d["route"].get("interface"))' 2>/dev/null
 }
 
 case "${1:-start}" in
@@ -76,5 +144,7 @@ case "${1:-start}" in
   status) status ;;
   open) start >/dev/null 2>&1; open "$URL" ;;
   logs) tail -n 60 "$LOGF" ;;
-  *) echo "用法：$0 start|stop|restart|status|open|logs"; exit 2 ;;
+  install) install_service ;;
+  uninstall) uninstall_service ;;
+  *) echo "用法：$0 start|stop|restart|status|open|logs|install|uninstall"; exit 2 ;;
 esac

@@ -10,10 +10,10 @@
 | --- | --- |
 | 作品名 | DJI 4G Hub |
 | 一句话 | 给「系统不承认存在」的 4G 链路，补一块能读懂它的界面 |
-| 形态 | macOS 菜单栏 App + 本地 Web 面板（`127.0.0.1:8787`） |
+| 形态 | macOS 菜单栏状态灯 + 本地 Web 面板（点一下用默认浏览器打开，`127.0.0.1:8787`） |
 | 硬件 | DJI Cellular Dongle 2（USB `2ca3:4009` / Fibocom NL668T-GL） |
-| 技术栈 | Python 3（标准库）· Swift / AppKit + WKWebView · 单文件 HTML/CSS/JS |
-| 代码量 | 2 661 行（`hubd` 777 · 面板 1 514 · App 290 · 脚本 80） |
+| 技术栈 | Python 3（标准库）· Swift / AppKit（只有状态栏，不含 WebKit）· 单文件 HTML/CSS/JS · POSIX shell |
+| 代码量 | 2 658 行（`hubd` 777 · 面板 1 514 · App 137 · 脚本 230） |
 | 第三方依赖 | 0 |
 | 许可 | MIT |
 
@@ -41,6 +41,8 @@
 - 出口检测：经 `ppp0` 查公网 IP 与归属地，带时间戳
 - 代理诊断：系统代理 / TUN 接管 / 代理核心 / 4G 是否承载默认流量
 - 操作：暂停、恢复、重新拨号、检测出口 IP
+- 菜单栏：纯文字状态 `4G` / `4G…` / `4G‖` / `4G!`，左键直接交给默认浏览器，不内嵌窗口
+- 安装：一行 `curl … | bash`，写入可卸载的 LaunchAgent，登录自启
 - 事件时间线：状态变化 + 操作审计
 - 三档外观（深 / 浅 / 跟随系统）、快捷键、窄屏抽屉、无障碍降级
 
@@ -49,10 +51,10 @@
 ## 四、技术亮点
 
 **1. 零依赖的两段式架构**
-`hubd` 只用 Python 标准库实现采样、聚合、SSE 推送与动作转发；面板是一个 1 514 行的单文件 HTML，没有 npm、没有构建步骤。评委拿到仓库，`git clone` 之后两条命令就能跑。
+`hubd` 只用 Python 标准库实现采样、聚合、SSE 推送与动作转发；面板是一个 1 514 行的单文件 HTML，没有 npm、没有构建步骤。评委拿到仓库，一行 `install.sh` 就能跑起来。
 
 **2. 采样与呈现分离**
-守护进程每秒采样一次，聚合成一个 JSON 快照；面板只负责渲染，不直接读系统命令。这样面板可以被替换、可以被嵌入 WKWebView，而采样逻辑不变。
+守护进程每秒采样一次，聚合成一个 JSON 快照；面板只负责渲染，不直接读系统命令。这样面板可以被替换、被浏览器直接打开，而采样逻辑不变。
 
 **3. 状态判断而不是状态展示**
 不只显示「已连接」，还同时给出「默认路由接口」和「4G 是否承载默认流量」。这是这个作品最实用的一行——它回答的是「我的流量到底走没走 4G」。
@@ -66,6 +68,9 @@
 **6. 诚实边界写进 UI**
 4G 下系统代理不生效、DNS 污染、实时信号轮询会占 AT 口——这些限制在设置页与信号页如实说明，不画一个假的「已修复」。
 
+**7. 安装是一行命令，也是一份可回滚的配置**
+`install.sh` 只做五件可重复的事：查环境、取代码、写 LaunchAgent、编译菜单栏 App、打开面板。不开机自启了就 `dji4g-hub uninstall`，不碰系统目录，不写 `/Library`。
+
 ---
 
 ## 五、运行环境与安装
@@ -73,6 +78,12 @@
 - macOS 13 及以上
 - Python 3.9 及以上（系统自带即可）
 - 已安装 `dji-cellular-dongle-mac` 守护进程（提供 `status.json` 与 `dji-dongle` 命令）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/install.sh | bash
+```
+
+它会检测底层组件、写入 LaunchAgent（登录自启）、编译菜单栏 App，并打开面板。只想跑一次不装自启：
 
 ```bash
 git clone https://github.com/ColinJasonLee/dji4g-hub.git
@@ -93,13 +104,14 @@ cd app && ./build.sh && open "DJI 4G Hub.app"
 
 | 步骤 | 操作 | 看点 |
 | --- | --- | --- |
-| 1 | 打开面板，停在概览页 | 主状态大字、地址三列、快捷操作的主次层级 |
+| 1 | 点菜单栏状态字，浏览器打开面板 | 主状态大字、地址三列、快捷操作的主次层级 |
 | 2 | 插入模块 | 5 秒内左侧设备卡与顶栏状态变化，无需刷新页面 |
 | 3 | 等拨号完成 | 地址出现、速率曲线开始走、信号条亮起 |
 | 4 | 点「检测出口 IP」 | 出口地址与归属地回填，时间戳更新 |
 | 5 | 切到「网络」页 | 说明为什么系统设置里没有它，以及面板如何补位 |
 | 6 | 切到「日志」页 | 刚才每一步都被记录成事件 |
 | 7 | 切外观三档 / 缩放窗口 | 浅色主题与手机宽度下的抽屉侧栏 |
+| 8 | 右键状态字「复制面板地址」 | 菜单栏只做三件事：开、复制、退出 |
 
 > 如果现场没有模块：面板会停在「等待模块」真实空态，仍可完整演示界面、路由与代理诊断、主题与窄屏。此时**不要**声称已连接。
 
@@ -119,16 +131,31 @@ A：读信号要占 AT 口，可能打断正在进行的数据会话。M1 只在
 **Q：数据会不会上传？**
 A：不会。面板只监听 `127.0.0.1`，全部数据留在本机；唯一的外发请求是经 `ppp0` 查出口 IP。
 
+**Q：为什么把 App 里的面板窗口去掉？**
+A：浏览器已经有标签页、书签、开发者工具，自制窗口只会更弱。App 退回它该做的事：在菜单栏显示一个状态字，点击把面板交给系统浏览器。
+
+**Q：底层组件的作者是谁？**
+A：[@henryj-dev](https://github.com/henryj-dev)，仓库 [dji-cellular-dongle-mac](https://github.com/henryj-dev/dji-cellular-dongle-mac)（MIT）。拨号、AT/PPP、默认路由与 DNS 都在那一层完成；本作品只读它的 `status.json` 并转发动作。致谢写在 README 与 `CONTRIBUTORS.md` 里。
+
 ---
 
-## 八、目录
+## 八、致谢
+
+本作品依赖 [@henryj-dev](https://github.com/henryj-dev) 的 [dji-cellular-dongle-mac](https://github.com/henryj-dev/dji-cellular-dongle-mac)（MIT）：用户态 AT/PPP、`pppd` 拨号、默认路由与 DNS 都由它完成，并输出 `status.json`。没有这一层，面板没有数据可显示。上游作者在 README 与 `CONTRIBUTORS.md` 中记名。
+
+---
+
+## 九、目录
 
 ```
-dji4g-hub        启停脚本
+install.sh       一键安装
+dji4g-hub        启停脚本 + LaunchAgent 安装/卸载
 hubd             Python 3 控制面
 web/index.html   单页面板
-app/             菜单栏 App
+app/             菜单栏 App（137 行，只显示状态）
 docs/screens/    界面截图
+docs/COMPETITION.md  本文件
+CONTRIBUTORS.md  贡献者与上游致谢
 README.md        中文说明
 README.en.md     English
 LICENSE          MIT

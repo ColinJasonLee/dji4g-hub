@@ -11,7 +11,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -swift-version 6 -target "${ARCH}-apple-macos13" -O \
   "$DIR/Sources/main.swift" \
   -o "$APP/Contents/MacOS/DJI4GHub" \
-  -framework AppKit -framework WebKit
+  -framework AppKit
 
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
 if [ -f "$DIR/AppIcon.icns" ]; then

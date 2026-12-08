@@ -5,8 +5,8 @@
 ![platform](https://img.shields.io/badge/platform-macOS%2013%2B-000000?logo=apple&logoColor=white)
 ![python](https://img.shields.io/badge/Python-3.9%20stdlib-3776AB?logo=python&logoColor=white)
 ![dependencies](https://img.shields.io/badge/dependencies-0-2ea44f)
+![contributors](https://img.shields.io/badge/contributors-2-6f42c1)
 ![license](https://img.shields.io/badge/license-MIT-blue)
-![stage](https://img.shields.io/badge/stage-M1-orange)
 
 > One screen for everything happening on a 4G link.
 
@@ -14,9 +14,15 @@ Plug in a **DJI Cellular Dongle 2** (`2ca3:4009` · Fibocom NL668T-GL) and macOS
 
 The modem was recognized. The system simply has no UI for it.
 
-**DJI 4G Hub is that UI**: device detection, dial state, local/peer addresses, default route, DNS, signal quality, live throughput, and public exit IP — all in a local panel bound to `127.0.0.1`, plus a menu-bar app that keeps it one click away.
+**DJI 4G Hub is that UI**: device detection, dial state, local/peer addresses, default route, DNS, signal quality, live throughput, and public exit IP — all in a local panel bound to `127.0.0.1`. The menu bar keeps a single status word (`4G` / `4G…` / `4G‖` / `4G!`); a click opens the panel in your default browser, with no embedded window.
 
 ![Overview · dark](docs/screens/overview-dark.png)
+
+One-line install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/install.sh | bash
+```
 
 ---
 
@@ -46,10 +52,49 @@ One job — getting online — done properly.
 | **Exit** | Public IP and location probed over `ppp0`, with a timestamp |
 | **Proxy diagnostics** | System proxy, TUN takeover, proxy core, whether 4G carries default traffic |
 | **Actions** | Pause / resume, redial, probe exit IP |
+| **Menu bar** | Plain-text status (`4G` / `4G…` / `4G‖` / `4G!`); left click opens the browser, right click can copy the panel address |
 | **History** | Event timeline (state changes + an audit trail of actions) |
 | **Appearance** | Dark / light / follow-system, remembered in `localStorage` |
 
 SMS, calls and GPS are out of scope — the sidebar keeps those entries, marks them `M4`, and greys them out rather than shipping dead buttons.
+
+---
+
+## Technical route
+
+1. **Plug into the layer below, don't rebuild dialing.** Dialing, the AT channel, default route and DNS belong to the upstream `dji-cellular-dongle-mac`. This project reads its `status.json` and sends actions through its control socket. The OS already does link management well; a rewrite would only add a failure point.
+2. **Sampling separate from rendering.** `hubd` samples once per second and aggregates one JSON snapshot; the panel only renders it. Either side can be replaced without touching the other.
+3. **Judgment before display.** It does not just say "connected" — it also says where the default route points and whether 4G carries default traffic. That is the answer people actually want.
+4. **One SSE stream with a polling fallback.** Changes reach the panel live and reconnect automatically; no CPU-burning polling loop, no WebSocket library.
+5. **Presentation in a single file.** `web/index.html` is 1,514 lines with inline CSS and JS — no npm, no build step. `git clone` and run, on any Mac.
+
+---
+
+## Architecture
+
+```text
+DJI Cellular Dongle 2       USB 2ca3:4009 / NL668T-GL
+        │
+        │  AT / PPP
+        ▼
+dji-cellular-dongle-mac     root helper + pppd
+        │
+        │  status.json
+        ▼
+hubd                        Python 3 stdlib · 127.0.0.1:8787
+        │
+        │  HTTP / SSE
+        ▼
+web/index.html              single-file panel · inline CSS/JS · no deps
+
+Menu-bar app (AppKit)       reads status.json only; click → default browser
+```
+
+- **hubd** samples state, interface counters, routes and DNS once per second, then aggregates one JSON snapshot
+- The panel subscribes to `/api/stream` with `EventSource` and reconnects on drop, with a `fetch` polling fallback
+- Buttons only send an action name; `hubd` forwards the real `pause / resume / reconnect` to the upstream daemon
+- The menu-bar app carries no UI — it reads `status.json` for one status word and hands clicks to the default browser
+- **Zero third-party dependencies**: `hubd` is Python standard library only; the panel has no npm and no build step
 
 ---
 
@@ -66,54 +111,52 @@ A typography-driven design: three grey levels, 1 px dividers, a single accent co
 | ![Network](docs/screens/network-dark.png) | ![Signal](docs/screens/signal-dark.png) |
 
 <p align="center">
-  <img src="docs/screens/mobile-dark.png" width="320" alt="Phone width" />
+  <img src="docs/screens/mobile-dark.png" width="320" alt="Mobile width" />
 </p>
 
-- **Five pages**: Overview / Network / Signal / Logs / Settings, hash-routed as `#/overview`
-- **Keyboard**: `⌘,` settings · `⌘⌥S` hide sidebar · `⌘R` reload · `⌘1` back to overview
-- **Accessibility**: `prefers-reduced-motion` drops to opacity-only transitions, `prefers-contrast: more` strengthens borders and secondary text, global `:focus-visible` ring
+- **Five pages**: Overview / Network / Signal / Log / Settings, hash-routed as `#/overview`
+- **Keyboard**: `⌘,` settings · `⌘⌥S` toggle sidebar · `⌘R` reload · `⌘1` back to overview
+- **Accessibility**: `prefers-reduced-motion` degrades to pure fades, `prefers-contrast: more` strengthens borders and secondary text, global `:focus-visible` ring
 - **Narrow screens**: at ≤ 980 px the sidebar becomes a drawer, closed by default, dismissed on navigation
 
 ---
 
-## Architecture
+## Install
 
-```text
-┌──────────────────────┐
-│ DJI Cellular Dongle 2│  USB 2ca3:4009 / NL668T-GL
-└──────────┬───────────┘
-           │ AT / PPP
-┌──────────▼───────────────┐        ┌────────────────────────────┐
-│ dji-cellular-dongle-mac  │        │ Menu-bar app (Swift/AppKit)│
-│  root helper + pppd      │        │  NSStatusItem + WKWebView  │
-│  → /var/run/…/status.json│        └────────────▲───────────────┘
-└──────────┬───────────────┘                     │ same HTML
-           │ status.json                          │
-┌──────────▼───────────────┐   HTTP/SSE   ┌──────┴─────────────────┐
-│ hubd (Python 3 stdlib)   │─────────────▶│ web/index.html panel   │
-│ sample + aggregate + act │  127.0.0.1   │ inline CSS/JS, no deps │
-└──────────────────────────┘   :8787      └────────────────────────┘
+**Requirements**: macOS 13+, Python 3.9+ (the system build is fine). The link itself needs [dji-cellular-dongle-mac](https://github.com/henryj-dev/dji-cellular-dongle-mac) installed first (it needs root, once).
+
+### One command
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/install.sh | bash
 ```
 
-- **hubd** samples state, interface counters, routing and DNS once per second and folds them into one JSON snapshot
-- The panel subscribes to `/api/stream` via `EventSource` and reconnects automatically, with `fetch` polling as a fallback
-- Buttons only send an action name; `pause / resume / reconnect` are forwarded by `hubd` to the underlying daemon
-- **No third-party dependencies**: `hubd` is pure Python stdlib; the panel has no npm, no build step
+Five steps, each safe to re-run:
 
----
+1. Checks macOS / Python 3.9+ / curl, and refuses to run under `sudo`
+2. Fetches the code into `~/Projects/dji4g-hub` (`git clone` when git exists, source tarball otherwise; an existing directory is reused, never overwritten)
+3. Writes the LaunchAgent `io.github.colinjasonlee.dji4g-hub`: starts at login, restarts after a crash
+4. Builds the menu-bar app into `~/Applications/DJI 4G Hub.app` when `swiftc` is available
+5. Opens the panel
 
-## Quick start
+Flags: `--no-app` skips the app, `--no-open` skips the browser.
 
-**Requirements**: macOS 13+, Python 3.9+ (the system one is fine), and `dji-cellular-dongle-mac` installed.
+**Uninstall** (keeps the code, removes autostart):
+
+```bash
+~/Projects/dji4g-hub/dji4g-hub uninstall
+```
+
+### Manual
 
 ```bash
 git clone https://github.com/ColinJasonLee/dji4g-hub.git
 cd dji4g-hub
 
-./dji4g-hub start     # daemonize on 127.0.0.1:8787
+./dji4g-hub start     # background, listens on 127.0.0.1:8787
 ./dji4g-hub open      # open the panel
-./dji4g-hub status
-./dji4g-hub logs
+./dji4g-hub status    # show state
+./dji4g-hub logs      # tail the log
 ./dji4g-hub stop
 ```
 
@@ -123,7 +166,7 @@ No `sudo`, no password.
 
 ```bash
 cd app && ./build.sh
-open "DJI 4G Hub.app"
+open "$HOME/Applications/DJI 4G Hub.app"
 ```
 
 ---
@@ -136,7 +179,7 @@ open "DJI 4G Hub.app"
 | --- | --- | --- |
 | `GET` | `/` | Serves `web/index.html` |
 | `GET` | `/api/status` | One-shot snapshot (JSON) |
-| `GET` | `/api/stream` | SSE, `event: tick`, pushed when state changes |
+| `GET` | `/api/stream` | SSE, `event: tick`, pushed on state change |
 | `POST` | `/api/action` | `{"action":"pause"｜"resume"｜"reconnect"｜"probe"}` |
 
 ---
@@ -151,28 +194,29 @@ open "DJI 4G Hub.app"
 | Byte counters | `netstat -ibn` |
 | DNS | `scutil --dns` |
 | Exit IP | `curl --interface ppp0 https://myip.ipip.net` |
-| Carrier | `AT+COPS?` (idle window) or the exit IP's location |
+| Carrier | `AT+COPS?` (idle AT window) or exit-IP location |
 
 ---
 
-## Safety boundaries
+## Security boundaries
 
 Deliberately narrow:
 
-- **No root, no password**
-- **No USB configuration writes, no firmware flashing, no system network changes**
-- **Loopback only** — `127.0.0.1`; data never leaves the machine and is unreachable from the LAN
-- **The only actions that can interrupt the link** are the ones you click: pause and redial
-- **No pretending in the UI**: real limitations (system proxy doesn't apply to 4G, DNS poisoning) are stated plainly instead of drawing a fake "fixed" badge
+- **No root, no password** (the upstream daemon owns dialing)
+- **No USB configuration writes, no firmware flashing, no system network-service edits**
+- **Loopback only** on `127.0.0.1`; data never leaves the Mac, and the LAN cannot reach it
+- **The only link-breaking actions** are the ones you click: pause and redial
+- **No fake fixes in the UI**: real limits such as system proxies not applying over 4G, or DNS poisoning, are stated as they are
 
 ---
 
 ## Design decisions
 
-- **Decide whether to animate before deciding how**. Status text and data rows never slide; only first paint and page switches get a 280 ms opacity + 6 px rise.
-- **Motion uses `transform` and `opacity` only**, so it runs on the compositor; `prefers-reduced-motion` removes the movement and keeps the fade.
-- **State lives in typography, not colour blocks**. 44 px primary state, tabular figures for data, one step down for supporting text; colour is reserved for normal / attention / error.
-- **Honest beats pretty**. The "waiting for module" and "no samples yet" states in these screenshots are real, not staged data.
+- **No embedded window.** The panel belongs in a browser: tabs, bookmarks and devtools already exist, and a hand-drawn window would only be worse. The menu bar keeps one status word that can be read at a glance.
+- **Ask "should this move?" before "how does it move?"** Status text and data rows never slide in; only first load and page changes get a 280 ms fade with a 6 px shift.
+- **Motion uses only `transform` and `opacity`**, on the compositor; `prefers-reduced-motion` drops the shift and keeps colour and opacity.
+- **State through typography, not colour blocks.** The primary status is 44 px, numbers are tabular, supporting text is one level down; colour is reserved for normal / attention / error.
+- **Honest beats pretty.** The "waiting for modem" and "no throughput yet" states in the screenshots are real, not staged for a picture.
 
 ---
 
@@ -180,16 +224,18 @@ Deliberately narrow:
 
 ```text
 dji4g-hub
-├── dji4g-hub            control script (start / stop / status / open / logs)
+├── install.sh           one-line installer (curl | bash)
+├── dji4g-hub            start/stop plus LaunchAgent install (start / stop / status / open / install / uninstall)
 ├── hubd                 Python 3 control plane (777 lines, stdlib only)
-├── web/index.html       single-file panel (1514 lines, inline CSS/JS)
-├── app/                 menu-bar app (Swift + WKWebView, 290 lines)
+├── web/index.html       single-file panel (1,514 lines, inline CSS/JS)
+├── app/                 menu-bar app (Swift / AppKit, 137 lines, status only)
 │   ├── Sources/main.swift
 │   ├── Info.plist
 │   └── build.sh
 ├── docs/
-│   ├── screens/         UI screenshots (dark/light, desktop/phone)
-│   └── COMPETITION.md   submission notes and demo script
+│   ├── screens/         screenshots (dark/light, desktop/mobile)
+│   └── COMPETITION.md   submission notes: what it is and how to demo it
+├── CONTRIBUTORS.md      contributors and upstream credit
 └── README.md / README.en.md
 ```
 
@@ -200,9 +246,17 @@ dji4g-hub
 | Stage | Scope | Status |
 | --- | --- | --- |
 | M1 | Panel + control script + menu-bar app | Done |
-| M2 | Lives in the menu bar, no browser needed | Done |
-| M3 | Launch at login (LaunchAgent); module reset needs one system approval | In progress |
-| M4 | SMS / GPS (requires a brief offline window for AT capability probing) | Planned |
+| M2 | Menu-bar status word; click hands off to the default browser, no embedded window | Done |
+| M3 | One-line install and autostart (LaunchAgent, uninstallable) | Done |
+| M4 | SMS / GPS (needs a brief offline window for AT capability probing) | Planned |
+
+---
+
+## Credits
+
+This project stands on [dji-cellular-dongle-mac](https://github.com/henryj-dev/dji-cellular-dongle-mac) by [@henryj-dev](https://github.com/henryj-dev).
+
+That layer does the hard part: opening the modem's AT/PPP interface from user space, dialing through the system `pppd`, handing the default route and carrier DNS to the whole Mac, reconnecting after drops, and publishing state to `/var/run/dji-cellular-dongle-mac/status.json`. Without it this panel would have nothing to show. Upstream is MIT-licensed; see [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ---
 
@@ -210,4 +264,4 @@ dji4g-hub
 
 [MIT](LICENSE) © 2026 ColinJasonLee
 
-Not affiliated with DJI. A personal research and visualization project around a publicly available USB device.
+Not affiliated with DJI. A personal study of a publicly available USB device.
