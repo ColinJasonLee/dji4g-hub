@@ -260,6 +260,14 @@ dji4g-hub
 
 ---
 
+## AI 辅助声明
+
+本项目的代码、文档、界面与预览页在 AI 助手「豆包」的辅助下完成；需求、取舍、验证与最终提交由作者负责。
+
+AI 没有 GitHub 账号，不能接受仓库邀请，也不能写进 `Co-authored-by`（那需要真实的姓名与邮箱）。因此它只以文字记名，出现在这里与 [CONTRIBUTORS.md](CONTRIBUTORS.md)，不冒充账号、不持有仓库权限。
+
+---
+
 ## 许可
 
 [MIT](LICENSE) © 2026 ColinJasonLee

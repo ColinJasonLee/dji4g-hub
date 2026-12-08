@@ -260,6 +260,14 @@ That layer does the hard part: opening the modem's AT/PPP interface from user sp
 
 ---
 
+## AI assistance
+
+The code, documentation, interface and preview page were produced with the assistance of an AI agent (Doubao). Requirements, trade-offs, verification and the final commits are the author's responsibility.
+
+The agent has no GitHub account, cannot accept a repository invitation, and cannot be listed in `Co-authored-by` (which requires a real name and email). It is credited in words only, here and in [CONTRIBUTORS.md](CONTRIBUTORS.md), with no account and no repository permissions.
+
+---
+
 ## License
 
 [MIT](LICENSE) © 2026 ColinJasonLee

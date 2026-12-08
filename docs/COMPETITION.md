@@ -16,6 +16,7 @@
 | 代码量 | 2 658 行（`hubd` 777 · 面板 1 514 · App 137 · 脚本 230） |
 | 第三方依赖 | 0 |
 | 许可 | MIT |
+| AI 辅助 | 是（豆包，无 GitHub 账号；代码与文档草稿，作者复核） |
 
 ---
 
@@ -142,6 +143,8 @@ A：[@henryj-dev](https://github.com/henryj-dev)，仓库 [dji-cellular-dongle-m
 ## 八、致谢
 
 本作品依赖 [@henryj-dev](https://github.com/henryj-dev) 的 [dji-cellular-dongle-mac](https://github.com/henryj-dev/dji-cellular-dongle-mac)（MIT）：用户态 AT/PPP、`pppd` 拨号、默认路由与 DNS 都由它完成，并输出 `status.json`。没有这一层，面板没有数据可显示。上游作者在 README 与 `CONTRIBUTORS.md` 中记名。
+
+本项目的代码、文档、界面与预览页在 AI 助手「豆包」辅助下完成；需求、判断、验证与最终提交由作者负责。AI 没有 GitHub 账号，只以文字记名，不冒充账号、不持有仓库权限。
 
 ---
 
