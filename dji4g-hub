@@ -6,11 +6,23 @@ set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 PIDF="$DIR/.hub.pid"
 LOGF="$DIR/.hub.log"
-PORT="${DJI4G_HUB_PORT:-8787}"
-URL="http://127.0.0.1:$PORT"
 LABEL="io.github.colinjasonlee.dji4g-hub"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
+# 未显式指定端口时，读已安装 LaunchAgent 里记录的端口，保证 status 与实际一致
+PORT="${DJI4G_HUB_PORT:-}"
+if [ -z "$PORT" ] && [ -f "$PLIST" ]; then
+  PORT=$(python3 - "$PLIST" 2>/dev/null <<'PY'
+import plistlib, sys
+try:
+    print(plistlib.load(open(sys.argv[1], 'rb')).get('EnvironmentVariables', {}).get('DJI4G_HUB_PORT', '8787'))
+except Exception:
+    print('8787')
+PY
+)
+fi
+PORT="${PORT:-8787}"
+URL="http://127.0.0.1:$PORT"
 
 alive() {
   [ -f "$PIDF" ] || return 1
