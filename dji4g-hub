@@ -1,0 +1,80 @@
+#!/bin/sh
+# dji4g-hub · 启停脚本
+# 用法：./dji4g-hub start|stop|restart|status|open|logs
+
+set -u
+DIR=$(cd "$(dirname "$0")" && pwd)
+PIDF="$DIR/.hub.pid"
+LOGF="$DIR/.hub.log"
+PORT="${DJI4G_HUB_PORT:-8787}"
+URL="http://127.0.0.1:$PORT"
+
+alive() {
+  [ -f "$PIDF" ] || return 1
+  pid=$(cat "$PIDF" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+  if alive; then
+    echo "已在运行（pid $(cat "$PIDF")）· $URL"
+    return 0
+  fi
+  if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "端口 $PORT 已被占用，先处理占用进程。" >&2
+    return 1
+  fi
+  nohup python3 "$DIR/hubd" >>"$LOGF" 2>&1 &
+  echo $! >"$PIDF"
+  i=0
+  while [ $i -lt 30 ]; do
+    if curl -s --max-time 1 "$URL/api/status" >/dev/null 2>&1; then
+      echo "已启动 · ${URL}（pid $(cat "$PIDF")）"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.3
+  done
+  echo "启动超时，看看日志：$LOGF" >&2
+  return 1
+}
+
+stop() {
+  if alive; then
+    pid=$(cat "$PIDF" 2>/dev/null)
+    kill "$pid" 2>/dev/null
+    i=0
+    while [ $i -lt 12 ]; do
+      kill -0 "$pid" 2>/dev/null || break
+      i=$((i + 1))
+      sleep 0.25
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    sleep 0.3
+    echo "已停止"
+  else
+    echo "未在运行"
+  fi
+  rm -f "$PIDF"
+}
+
+status() {
+  if alive; then
+    echo "运行中 · pid $(cat "$PIDF") · $URL"
+    curl -s --max-time 2 "$URL/api/status" \
+      | python3 -c 'import json,sys;d=json.load(sys.stdin);print("  状态:",d["daemon"]["state"],"| 地址:",d["net"].get("ip"),"| 路由:",d["route"].get("interface"))' 2>/dev/null
+  else
+    echo "未在运行"
+    return 1
+  fi
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) status ;;
+  open) start >/dev/null 2>&1; open "$URL" ;;
+  logs) tail -n 60 "$LOGF" ;;
+  *) echo "用法：$0 start|stop|restart|status|open|logs"; exit 2 ;;
+esac

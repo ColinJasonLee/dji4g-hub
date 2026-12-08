@@ -1,0 +1,32 @@
+# 运行期产物
+.hub.log
+.hub.pid
+.hub.launchd.log
+*.log
+
+# macOS
+.DS_Store
+._*
+-*
+
+# 构建产物
+app/build/
+*.app
+__pycache__/
+*.pyc
+
+# 旧版界面截图与概念图（保留在本地，不入库）
+docs/ui-*.png
+docs/hero-*.png
+docs/demo-loop.*
+docs/overview*.png
+docs/network*.png
+docs/settings.png
+docs/stage/
+
+# 展示站（非比赛提交内容）
+site/
+
+# 本地预览临时产物
+preview/
+preview*.html

@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""dji4g-hub · 本地控制面 daemon
+
+只做三件事：
+  1. 以固定节奏采样 dji-cellular-dongle-mac 的状态、ppp0 计数、路由与 DNS
+  2. 在 127.0.0.1 上暴露极小的 JSON / SSE 接口
+  3. 把用户点击翻译成 `dji-dongle pause|resume|reconnect`
+
+不碰 USB 配置、不改固件、不写系统网络设置；不申请 root，不需要密码。
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import select
+import subprocess
+import termios
+import threading
+import time
+import urllib.request
+from collections import deque
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs, quote
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+PORT = int(os.environ.get("DJI4G_HUB_PORT", "8787"))
+CLI = "/usr/local/bin/dji-dongle"
+STATUS_JSON = Path("/var/run/dji-cellular-dongle-mac/status.json")
+
+AUTO_DIR = Path.home() / ".dji4g-hub"
+AUTO_CFG = AUTO_DIR / "proxy-auto.json"
+AUTO_STATE = AUTO_DIR / "proxy-auto.state.json"
+CLASH_SOCK = Path(f"/var/run/clash-verge-service/users/{os.getuid()}/verge-mihomo.sock")
+
+DEFAULT_AUTO = {
+    "enabled": True,
+    "group": "🚀 节点选择",
+    "node_on_4g": "transit node",
+    "restore_on_exit": True,
+}
+
+SAMPLE_INTERVAL = 1.0
+HISTORY = 150            # 速率曲线保留的采样点（约 2.5 分钟）
+EVENT_LIMIT = 200
+
+DEVICE = {
+    "name": "DJI Cellular Dongle 2",
+    "vid": "2ca3",
+    "pid": "4009",
+    "module": "Fibocom NL668T-GL",
+    "firmware": "19906.5090.00.02.00.23",
+    "note": "5 个 USB 接口 · interface 2 = AT/PPP · 单一 USB 配置",
+}
+
+
+def run(cmd: list[str], timeout: float = 8.0) -> str:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (p.stdout or "") + (p.stderr or "")
+    except Exception as exc:  # noqa: BLE001
+        return f"__error__:{exc}"
+
+
+# ---------------------------------------------------------------- 运营商识别
+
+MCCMNC = {
+    "46000": "中国移动", "46002": "中国移动", "46004": "中国移动",
+    "46007": "中国移动", "46008": "中国移动", "46020": "中国移动",
+    "46001": "中国联通", "46006": "中国联通", "46009": "中国联通",
+    "46003": "中国电信", "46005": "中国电信", "46011": "中国电信", "46012": "中国电信",
+    "46015": "中国广电",
+}
+
+CARRIER_RULES = [
+    ("中国移动", ("china mobile", "cmcc", "中国移动", "移动通信", "移动")),
+    ("中国联通", ("china unicom", "unicom", "中国联通", "联通")),
+    ("中国电信", ("china telecom", "chinatelecom", "中国电信", "电信")),
+    ("中国广电", ("china broadnet", "broadnet", "中国广电", "广电")),
+]
+
+
+def carrier_from_text(text: str | None) -> str | None:
+    """从运营商名、ipip 归属地或 ipinfo org 里归一化出四大运营商。"""
+    if not text:
+        return None
+    low = str(text).lower()
+    for name, keys in CARRIER_RULES:
+        if any(k in low for k in keys):
+            return name
+    return None
+
+
+def parse_cops(text: str) -> tuple[str | None, str | None]:
+    """解析 AT+COPS? 的 +COPS: 0,0,"CHINA MOBILE",7 或数字 MCC/MNC。"""
+    m = re.search(r'\+COPS:\s*\d+\s*,\s*\d+\s*,\s*"([^"]+)"', text or "")
+    if not m:
+        return None, None
+    raw = m.group(1).strip()
+    if raw.isdigit():
+        return MCCMNC.get(raw) or raw, raw
+    return carrier_from_text(raw) or raw, None
+
+
+def at_probe_carrier() -> str | None:
+    """只在模块空闲时短促地问一次 AT+COPS?，不碰正在拨号的串口。"""
+    ports: list[str] = []
+    for pattern in ("/dev/cu.usbmodem*",):
+        for p in sorted(glob.glob(pattern)):
+            if p not in ports:
+                ports.append(p)
+    for dev in ports[:4]:
+        try:
+            fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            attrs = termios.tcgetattr(fd)
+            attrs[0] &= ~(termios.IXON | termios.IXOFF | termios.ICRNL)
+            attrs[2] |= termios.CLOCAL | termios.CREAD
+            attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
+            attrs[4] = termios.B115200
+            attrs[5] = termios.B115200
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            try:
+                while os.read(fd, 4096):
+                    pass
+            except (BlockingIOError, OSError):
+                pass
+            os.write(fd, b"AT+COPS?\r")
+            buf = b""
+            deadline = time.time() + 1.6
+            while time.time() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.15)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                if b"OK" in buf or b"ERROR" in buf:
+                    break
+            text = buf.decode("utf-8", "ignore")
+            if "+COPS:" in text:
+                return text
+        except (OSError, termios.error):
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return None
+
+
+# ---------------------------------------------------------------- 采样器
+
+class Sampler:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.started = time.time()
+
+        self.daemon: dict = {}
+        self.net: dict = {}
+        self.route: dict = {}
+        self.dns: list[str] = []
+        self.public: dict = {"ip": None, "loc": None, "at": 0}
+        self.proxy: dict = {"system": False, "port": None, "tun": False, "core": False}
+        self.usb: dict = {"present": False, "product": None, "serial": None, "at": 0}
+        self.carrier: dict = {"name": None, "mccmnc": None, "source": None, "at": 0}
+        self._carrier_ts = 0.0
+        self._carrier_probe_ts = 0.0
+        self._carrier_busy = False
+        self.auto_cfg = self._load_json(AUTO_CFG, DEFAULT_AUTO)
+        self.auto_state = self._load_json(AUTO_STATE, {"applied": False})
+        self._auto_warn_at = 0.0
+        if not AUTO_CFG.exists():
+            try:
+                AUTO_DIR.mkdir(parents=True, exist_ok=True)
+                AUTO_CFG.write_text(json.dumps(DEFAULT_AUTO, ensure_ascii=False, indent=2))
+            except Exception:  # noqa: BLE001
+                pass
+        self.counters: dict = {}
+        self.last_counters: dict | None = None
+        self.last_counter_ts = 0.0
+        self.series: deque = deque(maxlen=HISTORY)
+        self.session = {"rx": 0, "tx": 0, "state": None}
+        self.events: deque = deque(maxlen=EVENT_LIMIT)
+        self.daemon_ok = False
+        self._dns_ts = 0.0
+        self._pub_busy = False
+        self._last_pub_try = 0.0
+
+        self._event("info", "面板已启动，开始采样")
+        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._pub_loop, daemon=True).start()
+
+    # -- 事件
+    def _event(self, level: str, text: str) -> None:
+        with self.lock:
+            self.events.appendleft({
+                "ts": int(time.time()),
+                "level": level,
+                "text": text,
+            })
+
+    # -- 单次采样
+    def _sample_daemon(self) -> None:
+        raw = None
+        try:
+            raw = STATUS_JSON.read_text()
+        except Exception:  # noqa: BLE001
+            raw = None
+        if not raw:
+            out = run([CLI, "status", "--json"], timeout=6)
+            if out.startswith("__error__") or not out.strip().startswith("{"):
+                self.daemon_ok = False
+                return
+            raw = out
+        try:
+            data = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            self.daemon_ok = False
+            return
+
+        prev = self.daemon or {}
+        self.daemon_ok = True
+        self.daemon = data
+
+        if prev.get("state") != data.get("state"):
+            st = data.get("state")
+            label = {
+                "connected": "链路已连接",
+                "connecting": "正在连接",
+                "waiting": "等待模块",
+                "paused": "已暂停",
+                "error": "链路异常",
+            }.get(st, f"状态 {st}")
+            level = "ok" if st == "connected" else ("warn" if st in ("connecting", "waiting", "paused") else "err")
+            self._event(level, label)
+
+        if prev.get("paused") is not None and prev.get("paused") != data.get("paused"):
+            self._event("info", "已暂停数据连接" if data.get("paused") else "已恢复数据连接")
+
+        le, ple = data.get("last_end") or {}, prev.get("last_end") or {}
+        if le.get("at") and le.get("at") != ple.get("at"):
+            self._event("err", f"上一次会话结束：{le.get('result')} / {le.get('reason')}")
+
+    def _sample_net(self) -> None:
+        out = run(["ifconfig", "ppp0"])
+        net = {"iface": "ppp0", "up": False}
+        if out.startswith("__error__"):
+            self.net = net
+            return
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+) --> (\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            net["ip"], net["peer"] = m.group(1), m.group(2)
+        m = re.search(r"mtu (\d+)", out)
+        if m:
+            net["mtu"] = int(m.group(1))
+        net["up"] = "UP" in out and "RUNNING" in out
+        self.net = net
+
+    def _sample_route(self) -> None:
+        out = run(["route", "-n", "get", "default"])
+        route = {"interface": None, "gateway": None}
+        m = re.search(r"interface: (\S+)", out)
+        if m:
+            route["interface"] = m.group(1)
+        m = re.search(r"gateway: (\S+)", out)
+        if m:
+            route["gateway"] = m.group(1)
+        self.route = route
+
+    def _sample_counters(self) -> None:
+        out = run(["netstat", "-ibn"])
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 10 and f[0] == "ppp0":
+                try:
+                    self.counters = {"rx": int(f[5]), "tx": int(f[8])}
+                except ValueError:
+                    pass
+                break
+
+        now = time.monotonic()
+        if self.counters and self.last_counters and now > self.last_counter_ts:
+            dt = now - self.last_counter_ts
+            drx = self.counters["rx"] - self.last_counters["rx"]
+            dtx = self.counters["tx"] - self.last_counters["tx"]
+            if drx < 0 or dtx < 0:      # 接口重建，计数归零
+                drx = dtx = 0
+            rx_bps = drx / dt
+            tx_bps = dtx / dt
+            state = self.daemon.get("state")
+            if state == "connected":
+                self.session["rx"] += drx
+                self.session["tx"] += dtx
+            if self.session["state"] == "connected" and state != "connected":
+                self.session["rx"] = 0
+                self.session["tx"] = 0
+            self.session["state"] = state
+            self.series.append({"t": int(time.time()), "rx": round(rx_bps), "tx": round(tx_bps)})
+        if self.counters:
+            self.last_counters = dict(self.counters)
+            self.last_counter_ts = now
+
+    def _sample_proxy(self) -> None:
+        """识别代理是否接管了出口，以及它是系统代理还是 TUN。"""
+        now = time.time()
+        if now - getattr(self, "_proxy_ts", 0) < 10:
+            return
+        self._proxy_ts = now
+
+        out = run(["scutil", "--proxy"])
+        flags = {}
+        for key in ("HTTPEnable", "HTTPSEnable", "SOCKSEnable"):
+            m = re.search(rf"{key} : (\d)", out)
+            flags[key] = m.group(1) == "1" if m else False
+        port = None
+        for key in ("HTTPPort", "HTTPSPort", "SOCKSPort"):
+            m = re.search(rf"{key} : (\d+)", out)
+            if m:
+                port = int(m.group(1))
+                break
+
+        routes = run(["netstat", "-rn", "-f", "inet"])
+        tun = bool(re.search(r"^(0/1|128\.0/1)\s", routes, re.M))
+
+        core = False
+        for name in ("verge-mihomo", "mihomo", "clash"):
+            p = subprocess.run(["pgrep", "-f", name], capture_output=True, text=True)
+            if p.returncode == 0 and p.stdout.strip():
+                core = True
+                break
+
+        self.proxy = {
+            "system": any(flags.values()),
+            "port": port,
+            "tun": tun,
+            "core": core,
+        }
+
+    # -- 4G 自动切代理（通过 mihomo 的本地控制接口）
+    @staticmethod
+    def _load_json(path: Path, default: dict) -> dict:
+        try:
+            data = json.loads(path.read_text())
+            return {**default, **data}
+        except Exception:  # noqa: BLE001
+            return dict(default)
+
+    def _save_state(self) -> None:
+        try:
+            AUTO_DIR.mkdir(parents=True, exist_ok=True)
+            AUTO_STATE.write_text(json.dumps(self.auto_state, ensure_ascii=False))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _clash(self, method: str, path: str, body: dict | None = None) -> str | None:
+        if not CLASH_SOCK.exists():
+            return None
+        cmd = ["curl", "-s", "--max-time", "4", "--unix-socket", str(CLASH_SOCK)]
+        if method == "PUT":
+            cmd += [
+                "-X", "PUT",
+                "-H", "Content-Type: application/json",
+                "--data", json.dumps(body or {}, ensure_ascii=False),
+            ]
+        cmd.append("http://localhost" + path)
+        out = run(cmd, timeout=8)
+        if out.startswith("__error__"):
+            return None
+        return out
+
+    def _group_now(self, group: str) -> str | None:
+        out = self._clash("GET", "/proxies/" + quote(group, safe=""))
+        if not out:
+            return None
+        try:
+            return json.loads(out).get("now")
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _select_node(self, group: str, name: str) -> bool:
+        out = self._clash("PUT", "/proxies/" + quote(group, safe=""), {"name": name})
+        return out is not None and out.strip() == ""  # 成功返回 204 空体
+
+    def _clash_mode(self) -> str | None:
+        out = self._clash("GET", "/configs")
+        if not out:
+            return None
+        try:
+            return json.loads(out).get("mode")
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _auto_proxy(self) -> None:
+        cfg = self.auto_cfg
+        if not cfg.get("enabled"):
+            return
+        group = cfg.get("group") or DEFAULT_AUTO["group"]
+        node = cfg.get("node_on_4g") or DEFAULT_AUTO["node_on_4g"]
+        want = bool(self.net.get("up")) and self.route.get("interface") == "ppp0"
+        st = self.auto_state
+
+        if want and not st.get("applied"):
+            if self._clash_mode() == "global":
+                group = "GLOBAL"
+            prev = self._group_now(group)
+            if not prev or prev == node:
+                return
+            if self._select_node(group, node):
+                self.auto_state = {"applied": True, "prev": prev, "group": group, "at": int(time.time())}
+                self._save_state()
+                self._event("info", f"插上 4G，代理已切到 TCP 节点：{node}")
+            elif time.time() - self._auto_warn_at > 120:
+                self._auto_warn_at = time.time()
+                self._event("warn", "切换代理节点失败：Clash 控制接口没有响应")
+            return
+
+        if (not want) and st.get("applied"):
+            group = st.get("group") or group
+            cur = self._group_now(group)
+            prev = st.get("prev")
+            if cfg.get("restore_on_exit", True) and prev and (cur == node or cur is None):
+                self._select_node(group, prev)
+                self._event("info", f"4G 已断开，代理恢复为：{prev}")
+            self.auto_state = {"applied": False, "prev": prev, "at": int(time.time())}
+            self._save_state()
+
+    def _sample_usb(self) -> None:
+        now = time.time()
+        if now - getattr(self, "_usb_ts", 0) < 5:
+            return
+        self._usb_ts = now
+        out = run(["ioreg", "-c", "IOUSBHostDevice", "-r", "-d", "1", "-w", "0"], timeout=5)
+        present = '"idVendor" = 11427' in out and '"idProduct" = 16393' in out
+        product = serial = None
+        if present:
+            for block in out.split("+-o "):
+                if '"idVendor" = 11427' in block and '"idProduct" = 16393' in block:
+                    m = re.search(r'"USB Product Name" = "([^"]*)"', block)
+                    if m:
+                        product = m.group(1)
+                    m = re.search(r'"USB Serial Number" = "([^"]*)"', block)
+                    if m:
+                        serial = m.group(1)
+                    break
+        self.usb = {
+            "present": present,
+            "product": product or ("Baiwang" if present else None),
+            "serial": serial,
+            "at": int(now),
+        }
+
+    def _set_carrier(self, name: str | None, mccmnc: str | None = None, source: str | None = None) -> None:
+        if not name:
+            return
+        old = self.carrier.get("name")
+        self.carrier = {
+            "name": name,
+            "mccmnc": mccmnc,
+            "source": source,
+            "at": int(time.time()),
+        }
+        if name != old:
+            self._event("info", f"运营商：{name}")
+
+    def _probe_carrier_at(self) -> None:
+        if self._carrier_busy:
+            return
+        self._carrier_busy = True
+        try:
+            text = at_probe_carrier()
+            name, mccmnc = parse_cops(text or "")
+            if name:
+                self._set_carrier(name, mccmnc, "AT+COPS")
+        finally:
+            self._carrier_busy = False
+
+    def _sample_carrier(self) -> None:
+        now = time.time()
+        present = bool(self.usb.get("present")) or bool(self.daemon.get("devices"))
+        if not present:
+            if self.carrier.get("name"):
+                self.carrier = {"name": None, "mccmnc": None, "source": None, "at": int(now)}
+            return
+
+        # 已连接时优先从出口 IP 归属地拿运营商，不需要占用 AT 口
+        name = carrier_from_text(self.public.get("loc"))
+        if name:
+            self._set_carrier(name, source="出口 IP")
+            return
+
+        # 未连接时，等模块空闲再短促查询一次，失败 2 分钟内不重试
+        if self.daemon.get("state") not in ("waiting", "error"):
+            return
+        if now - self._carrier_probe_ts < 120:
+            return
+        self._carrier_probe_ts = now
+        threading.Thread(target=self._probe_carrier_at, daemon=True).start()
+
+    def _sample_dns(self) -> None:
+        if time.time() - self._dns_ts < 60:
+            return
+        out = run(["scutil", "--dns"])
+        servers: list[str] = []
+        for line in out.splitlines():
+            m = re.search(r"nameserver\[\d+\] : (\S+)", line)
+            if m and m.group(1) not in servers:
+                servers.append(m.group(1))
+        if servers:
+            self.dns = servers[:3]
+        self._dns_ts = time.time()
+
+    def _loop(self) -> None:
+        while True:
+            t0 = time.time()
+            try:
+                self._sample_daemon()
+                self._sample_net()
+                self._sample_route()
+                self._sample_counters()
+                self._sample_proxy()
+                self._auto_proxy()
+                self._sample_usb()
+                self._sample_carrier()
+                self._sample_dns()
+                with self.lock:
+                    self.seq += 1
+            except Exception as exc:  # noqa: BLE001
+                self._event("err", f"采样异常：{exc}")
+            time.sleep(max(0.2, SAMPLE_INTERVAL - (time.time() - t0)))
+
+    # -- 公网 IP（低频，避免无谓流量）
+    def _pub_loop(self) -> None:
+        while True:
+            time.sleep(5)
+            if self.daemon.get("state") != "connected":
+                continue
+            now = time.time()
+            interval = 300 if self.public.get("ip") else 60
+            if now - self._last_pub_try < interval:
+                continue
+            self.refresh_public(log_fail=False)
+
+    def refresh_public(self, log_fail: bool = True) -> dict:
+        if self._pub_busy:
+            return self.public
+        self._pub_busy = True
+        try:
+            ip, loc = None, None
+            # 先走不依赖 DNS 的 Cloudflare trace：TUN 的 fake-ip 解析不到真地址，
+            # 而 1.1.1.1 是字面 IP，绑定 ppp0 后能直接测出 4G 的真实出口。
+            out = run(["curl", "-s", "--max-time", "8", "--interface", "ppp0", "https://1.1.1.1/cdn-cgi/trace"], timeout=12)
+            m = re.search(r"^ip=(.+)$", out, re.M)
+            if m:
+                ip = m.group(1).strip()
+                loc = "Cloudflare trace · ppp0"
+            if ip and loc == "Cloudflare trace · ppp0":
+                # Cloudflare 只给 IP，不给归属地；再问一次 ipip 拿“省市 + 运营商”
+                out2 = run(["curl", "-s", "--max-time", "6", "--interface", "ppp0", "https://myip.ipip.net"], timeout=10)
+                m2 = re.search(r"IP[：:]\s*([0-9.]+)\s*来自于[：:]\s*(.+)", out2)
+                if m2:
+                    ip = m2.group(1) or ip
+                    loc = m2.group(2).strip()
+            if not ip:
+                out = run(["curl", "-s", "--max-time", "8", "--interface", "ppp0", "https://myip.ipip.net"], timeout=12)
+                if "IP" in out:
+                    m = re.search(r"IP[：:]\s*([0-9.]+)\s*来自于[：:]\s*(.+)", out)
+                    if m:
+                        ip, loc = m.group(1), m.group(2).strip()
+            if not ip:
+                out = run(["curl", "-s", "--max-time", "8", "https://api.ipify.org"], timeout=12)
+                if re.fullmatch(r"[0-9.]+", out.strip()):
+                    ip = out.strip()
+            if ip and not carrier_from_text(loc):
+                # 最后一层兜底：ipinfo 的 org 字段通常带运营商英文名
+                out3 = run(["curl", "-s", "--max-time", "6", "--interface", "ppp0", "https://ipinfo.io/json"], timeout=10)
+                try:
+                    info = json.loads(out3)
+                    org = (info.get("org") or "").strip()
+                    city = " ".join(x for x in (info.get("city"), info.get("region")) if x)
+                    if org:
+                        loc = (city + " · " + org).strip(" ·") if city else org
+                except Exception:  # noqa: BLE001
+                    pass
+            if ip:
+                self.public = {"ip": ip, "loc": loc, "at": int(time.time())}
+                cname = carrier_from_text(loc)
+                if cname:
+                    self._set_carrier(cname, source="出口 IP")
+                self._event("info", f"出口 IP：{ip}{' · ' + loc if loc else ''}")
+            elif log_fail:
+                self._event("warn", "公网 IP 检测失败（链路可能刚重连，稍后重试）")
+        finally:
+            self._pub_busy = False
+            self._last_pub_try = time.time()
+        return self.public
+
+    # -- 对外快照
+    def snapshot(self) -> dict:
+        with self.lock:
+            d = dict(self.daemon)
+            signal = d.get("signal") or {}
+            # 没连上时守护进程可能还留着上一次的 RSRP；这里直接清空，
+            # 避免界面在“等待模块/未连接”时显示一格信号。
+            if d.get("state") != "connected":
+                signal = {}
+            daemon = {
+                "state": d.get("state"),
+                "paused": d.get("paused"),
+                "connected_since": d.get("connected_since"),
+                "session_started": d.get("session_started"),
+                "signal": signal,
+                "last_end": d.get("last_end") or {},
+                "updated": d.get("updated"),
+                "devices": d.get("devices"),
+            }
+            return {
+                "ts": int(time.time()),
+                "uptime": int(time.time() - self.started),
+                "daemon_ok": self.daemon_ok,
+                "daemon": daemon,
+                "net": dict(self.net),
+                "route": dict(self.route),
+                "dns": list(self.dns),
+                "public": {**self.public, "via_4g": self.route.get("interface") == "ppp0"},
+                "proxy": dict(self.proxy),
+                "usb": dict(self.usb),
+                "carrier": dict(self.carrier),
+                "auto_proxy": {
+                    "enabled": bool(self.auto_cfg.get("enabled")),
+                    "node": self.auto_cfg.get("node_on_4g"),
+                    "group": self.auto_cfg.get("group"),
+                    "applied": bool(self.auto_state.get("applied")),
+                },
+                "counters": dict(self.counters),
+                "traffic": {
+                    "session_rx": self.session["rx"],
+                    "session_tx": self.session["tx"],
+                },
+                "series": list(self.series),
+                "events": list(self.events)[:40],
+                "device": DEVICE,
+            }
+
+    # -- 动作
+    def action(self, name: str) -> dict:
+        if name == "probe":
+            threading.Thread(target=self.refresh_public, daemon=True).start()
+            return {"ok": True, "message": "正在检测出口 IP"}
+        if name not in ("pause", "resume", "reconnect"):
+            return {"ok": False, "message": f"未知操作：{name}"}
+        if name == "pause" and self.daemon.get("paused"):
+            return {"ok": True, "message": "已是暂停状态"}
+        if name == "resume" and not self.daemon.get("paused"):
+            return {"ok": True, "message": "链路本来就在运行"}
+        out = run([CLI, name], timeout=40)
+        ok = not out.startswith("__error__")
+        snippet = out.strip().splitlines()[-1] if out.strip() else ""
+        if ok:
+            self._event("info", f"执行操作：{name}")
+        else:
+            self._event("err", f"操作失败：{name} · {snippet}")
+        return {"ok": ok, "message": snippet or ("已下发 " + name)}
+
+
+SAMPLER = Sampler()
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "dji4g-hub/0.1"
+
+    def log_message(self, fmt, *args):  # 静音访问日志
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            try:
+                html = (WEB / "index.html").read_bytes()
+            except FileNotFoundError:
+                self._send(500, b"index.html missing", "text/plain")
+                return
+            self._send(200, html, "text/html; charset=utf-8")
+            return
+        if path == "/api/status":
+            self._json(SAMPLER.snapshot())
+            return
+        if path == "/api/stream":
+            self._stream()
+            return
+        if path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path != "/api/action":
+            self._send(404, b"not found", "text/plain")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:  # noqa: BLE001
+            self._json({"ok": False, "message": "请求体不是 JSON"}, 400)
+            return
+        action = str(payload.get("action") or "")
+        if action == "usb_reset":
+            self._json({
+                "ok": False,
+                "need_admin": True,
+                "message": "重置模块需要管理员授权，M3 会做成按钮；现在请用终端执行 usb_reset。",
+            })
+            return
+        self._json(SAMPLER.action(action))
+
+    def _stream(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        last_seq = -1
+        try:
+            while True:
+                seq = SAMPLER.seq
+                if seq != last_seq:
+                    data = json.dumps(SAMPLER.snapshot(), ensure_ascii=False)
+                    self.wfile.write(b"event: tick\ndata: " + data.encode() + b"\n\n")
+                    self.wfile.flush()
+                    last_seq = seq
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+
+def main() -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.daemon_threads = True
+    print(f"dji4g-hub listening on http://127.0.0.1:{PORT}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
