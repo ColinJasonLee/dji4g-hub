@@ -24,7 +24,7 @@ docs/network*.png
 docs/settings.png
 docs/stage/
 
-# 展示站（非比赛提交内容）
+# 展示站（不纳入版本控制）
 site/
 
 # 本地预览临时产物

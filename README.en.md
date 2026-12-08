@@ -237,8 +237,7 @@ dji4g-hub
 │   ├── Info.plist
 │   └── build.sh
 ├── docs/
-│   ├── screens/         screenshots (dark/light, desktop/mobile)
-│   └── COMPETITION.md   submission notes: what it is and how to demo it
+│   └── screens/         screenshots (dark/light, desktop/mobile)
 ├── CONTRIBUTORS.md      contributors and upstream credit
 └── README.md / README.en.md
 ```

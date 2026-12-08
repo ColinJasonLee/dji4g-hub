@@ -237,8 +237,7 @@ dji4g-hub
 │   ├── Info.plist
 │   └── build.sh
 ├── docs/
-│   ├── screens/         界面截图（深/浅、桌面/手机）
-│   └── COMPETITION.md   参赛材料：作品说明与演示脚本
+│   └── screens/         界面截图（深/浅、桌面/手机）
 ├── CONTRIBUTORS.md      贡献者与上游致谢
 └── README.md / README.en.md
 ```
