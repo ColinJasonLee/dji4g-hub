@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/instal
 | --- | --- | --- |
 | The link is invisible | `ppp0` never shows up in System Settings | Translates `ifconfig` / `route` / `netstat` into readable state |
 | No idea whether traffic uses 4G | Proxies and TUN steal the default route | The overview names the default-route interface and whether 4G actually carries it |
-| No idea how good the signal is | The AT port is only free around dial time | Measures RSRP / RSRQ / RSSI after connect, with a plain-language scale |
+| No idea how good the signal is | The OS tells you online or offline, never dBm | Shows the upstream RSRP / RSRQ / RSSI and turns them into plain words |
 | No idea how much actually moved | There are no counters anywhere | 2.5-minute chart + session bytes + interface totals, three separate scopes |
 | No idea what happened after a drop | There is no log | An event timeline of state changes and every action taken |
 
@@ -48,7 +48,7 @@ One job — getting online — done properly.
 | **Device** | `ioreg` match on `2ca3:4009`, appears on the Network page within 5 s of insertion, before any dial |
 | **Routing** | Default-route interface, gateway, DNS 1/2, sampled live |
 | **Throughput** | Live up/down rate (1 s samples, 150-point window), session bytes, interface totals |
-| **Signal** | RSRP / RSRQ / RSSI measured at connect, quality tier, timestamp; the whole group hides when disconnected instead of showing stale values |
+| **Signal** | RSRP / RSRQ / RSSI from `status.json` (measured upstream), quality tier and timestamp; the group hides when disconnected instead of showing stale values |
 | **Exit** | Public IP and location probed over `ppp0`, with a timestamp |
 | **Proxy diagnostics** | System proxy, TUN takeover, proxy core, whether 4G carries default traffic |
 | **Actions** | Pause / resume, redial, probe exit IP |
@@ -66,7 +66,7 @@ SMS, calls and GPS are out of scope — the sidebar keeps those entries, marks t
 2. **Sampling separate from rendering.** `hubd` samples once per second and aggregates one JSON snapshot; the panel only renders it. Either side can be replaced without touching the other.
 3. **Judgment before display.** It does not just say "connected" — it also says where the default route points and whether 4G carries default traffic. That is the answer people actually want.
 4. **One SSE stream with a polling fallback.** Changes reach the panel live and reconnect automatically; no CPU-burning polling loop, no WebSocket library.
-5. **Presentation in a single file.** `web/index.html` is 1,514 lines with inline CSS and JS — no npm, no build step. `git clone` and run, on any Mac.
+5. **Presentation in a single file.** `web/index.html` is 1,509 lines with inline CSS and JS — no npm, no build step. `git clone` and run, on any Mac.
 
 ---
 
@@ -115,7 +115,7 @@ A typography-driven design: three grey levels, 1 px dividers, a single accent co
 </p>
 
 - **Five pages**: Overview / Network / Signal / Log / Settings, hash-routed as `#/overview`
-- **Keyboard**: `⌘,` settings · `⌘⌥S` toggle sidebar · `⌘R` reload · `⌘1` back to overview
+- **Navigation**: everything lives in the page; the panel does not intercept browser shortcuts (reload stays `⌘R`, zoom stays `⌘+` / `⌘-`)
 - **Accessibility**: `prefers-reduced-motion` degrades to pure fades, `prefers-contrast: more` strengthens borders and secondary text, global `:focus-visible` ring
 - **Narrow screens**: at ≤ 980 px the sidebar becomes a drawer, closed by default, dismissed on navigation
 
@@ -131,13 +131,14 @@ A typography-driven design: three grey levels, 1 px dividers, a single accent co
 curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/install.sh | bash
 ```
 
-Five steps, each safe to re-run:
+Six steps, each safe to re-run:
 
 1. Checks macOS / Python 3.9+ / curl, and refuses to run under `sudo`
-2. Fetches the code into `~/Projects/dji4g-hub` (`git clone` when git exists, source tarball otherwise; an existing directory is reused, never overwritten)
-3. Writes the LaunchAgent `io.github.colinjasonlee.dji4g-hub`: starts at login, restarts after a crash
-4. Builds the menu-bar app into `~/Applications/DJI 4G Hub.app` when `swiftc` is available
-5. Opens the panel
+2. Checks whether `dji-cellular-dongle-mac` is installed; only warns if missing
+3. Fetches the code into `~/Projects/dji4g-hub` (`git clone` when git exists, source tarball otherwise; an existing directory is reused, never overwritten)
+4. Writes the LaunchAgent `io.github.colinjasonlee.dji4g-hub`: starts at login, restarts after a crash
+5. Builds the menu-bar app into `~/Applications/DJI 4G Hub.app` when `swiftc` is available
+6. Opens the panel
 
 Flags: `--no-app` skips the app, `--no-open` skips the browser.
 
@@ -173,7 +174,7 @@ open "$HOME/Applications/DJI 4G Hub.app"
 
 ## API
 
-`hubd` exposes four endpoints, all bound to loopback.
+`hubd` exposes four API endpoints plus a static favicon, all bound to loopback.
 
 | Method | Path | Description |
 | --- | --- | --- |
@@ -181,6 +182,8 @@ open "$HOME/Applications/DJI 4G Hub.app"
 | `GET` | `/api/status` | One-shot snapshot (JSON) |
 | `GET` | `/api/stream` | SSE, `event: tick`, pushed on state change |
 | `POST` | `/api/action` | `{"action":"pause"｜"resume"｜"reconnect"｜"probe"}` |
+
+A reserved `usb_reset` action only returns a "needs administrator approval" notice today; the panel does not expose it.
 
 ---
 
@@ -190,10 +193,11 @@ open "$HOME/Applications/DJI 4G Hub.app"
 | --- | --- |
 | State / signal | `/var/run/dji-cellular-dongle-mac/status.json` |
 | Address / peer / MTU | `ifconfig ppp0` |
-| Default route | `route -n get default` |
+| Default route | `netstat -rn -f inet` |
+| System proxy | `scutil --proxy` |
 | Byte counters | `netstat -ibn` |
 | DNS | `scutil --dns` |
-| Exit IP | `curl --interface ppp0 https://myip.ipip.net` |
+| Exit IP | `curl --interface ppp0 https://myip.ipip.net` (Cloudflare fallback for the IP, then geolocation) |
 | Carrier | `AT+COPS?` (idle AT window) or exit-IP location |
 
 ---
@@ -204,7 +208,7 @@ Deliberately narrow:
 
 - **No root, no password** (the upstream daemon owns dialing)
 - **No USB configuration writes, no firmware flashing, no system network-service edits**
-- **Loopback only** on `127.0.0.1`; data never leaves the Mac, and the LAN cannot reach it
+- **Loopback only** on `127.0.0.1`; the panel opens no external port, and apart from the exit-IP probe over `ppp0` it makes no outbound requests. The LAN cannot reach it
 - **The only link-breaking actions** are the ones you click: pause and redial
 - **No fake fixes in the UI**: real limits such as system proxies not applying over 4G, or DNS poisoning, are stated as they are
 
@@ -227,7 +231,7 @@ dji4g-hub
 ├── install.sh           one-line installer (curl | bash)
 ├── dji4g-hub            start/stop plus LaunchAgent install (start / stop / status / open / install / uninstall)
 ├── hubd                 Python 3 control plane (777 lines, stdlib only)
-├── web/index.html       single-file panel (1,514 lines, inline CSS/JS)
+├── web/index.html       single-file panel (1,509 lines, inline CSS/JS)
 ├── app/                 menu-bar app (Swift / AppKit, 137 lines, status only)
 │   ├── Sources/main.swift
 │   ├── Info.plist

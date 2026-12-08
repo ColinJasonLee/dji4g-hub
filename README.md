@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/instal
 | --- | --- | --- |
 | 看不见链路 | `ppp0` 不出现在系统网络设置里 | 把 `ifconfig` / `route` / `netstat` 的结果翻译成能读的状态 |
 | 不知道流量走没走 4G | 系统代理、TUN 会抢默认路由 | 概览页直接标出「默认路由接口」与「4G 是否承载默认流量」 |
-| 不知道信号好坏 | 模块只在拨号窗口能读 AT 口 | 连接后测量 RSRP / RSRQ / RSSI，并给出分级解释 |
+| 不知道信号好坏 | 系统只告诉你「有没有网」，不给 dBm | 展示上游测得的 RSRP / RSRQ / RSSI，翻译成「很好 / 一般 / 弱」 |
 | 不知道到底跑了多少 | 没有计数器 | 2.5 分钟速率曲线 + 本次会话 + 接口累计，三个口径分开算 |
 | 断线后不知道发生过什么 | 没有日志 | 事件时间线记录状态变化与每一次操作 |
 
@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/instal
 | **模块识别** | `ioreg` 读 `2ca3:4009`，插上 5 秒内出现在「网络」页，不等拨号 |
 | **路由** | 默认路由接口、网关、DNS 1/2，实时反映系统状态 |
 | **流量** | 实时上下行速率（1 s 采样、150 点窗口）、本次会话收发字节、接口累计字节 |
-| **信号** | 连接时测得的 RSRP / RSRQ / RSSI、信号等级、测量时间；未连接时整组隐藏，不显示旧值 |
+| **信号** | 展示上游写入 `status.json` 的 RSRP / RSRQ / RSSI、信号等级与测量时间；未连接时整组隐藏，不显示旧值 |
 | **出口** | 走 `ppp0` 检测公网 IP 与归属地，带时间戳 |
 | **代理诊断** | 系统代理、TUN 接管、代理核心、4G 是否承载默认流量 |
 | **操作** | 暂停 / 恢复、重新拨号、检测出口 IP |
@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/instal
 2. **采样与呈现分离**。`hubd` 每秒采一次，聚合成一个 JSON 快照；面板只负责渲染。采样逻辑与界面可以各自替换，互不牵制。
 3. **判断先于展示**。不只说「已连接」，同时说「默认路由落在哪」「4G 有没有承载默认流量」——后者才是用户真正要的答案。
 4. **一条 SSE 推送 + 轮询兜底**。状态变化实时到面板，断线自动重连；不用轮询把 CPU 烧起来，也不依赖 WebSocket 库。
-5. **呈现收在一只文件里**。1 514 行的 `web/index.html`，内联 CSS 与 JS，没有 npm、没有构建步骤；换台机器 `git clone` 就能跑。
+5. **呈现收在一只文件里**。1 509 行的 `web/index.html`，内联 CSS 与 JS，没有 npm、没有构建步骤；换台机器 `git clone` 就能跑。
 
 ---
 
@@ -115,7 +115,7 @@ web/index.html              单页面板 · 内联 CSS/JS · 零依赖
 </p>
 
 - **5 个页面**：概览 / 网络 / 信号 / 日志 / 设置，`#/overview` 形式的哈希路由
-- **键盘**：`⌘,` 设置 · `⌘⌥S` 隐藏边栏 · `⌘R` 重新载入 · `⌘1` 回到概览
+- **导航**：全部用页面内的导航与按钮；面板不拦截浏览器快捷键（刷新仍是 `⌘R`，缩放仍是 `⌘+` / `⌘-`）
 - **无障碍**：`prefers-reduced-motion` 降级为纯透明度过渡、`prefers-contrast: more` 加强描边与次级文字、全局 `:focus-visible` 焦点环
 - **窄屏**：≤ 980 px 时侧栏变成抽屉，默认收起，点导航自动关闭
 
@@ -131,13 +131,14 @@ web/index.html              单页面板 · 内联 CSS/JS · 零依赖
 curl -fsSL https://raw.githubusercontent.com/ColinJasonLee/dji4g-hub/main/install.sh | bash
 ```
 
-它做五件事，每一步都可以单独重来：
+它做六件事，每一步都可以单独重来：
 
 1. 检查 macOS / Python 3.9+ / curl，拒绝用 `sudo` 运行
-2. 把代码取到 `~/Projects/dji4g-hub`（有 `git` 用 `git clone`，没有就下源码包；目录已存在则直接复用，不覆盖）
-3. 写入 LaunchAgent `io.github.colinjasonlee.dji4g-hub`：登录即启动、异常退出自动拉起
-4. 有 `swiftc` 就顺手编译菜单栏 App 到 `~/Applications/DJI 4G Hub.app`
-5. 打开面板
+2. 检查 `dji-cellular-dongle-mac` 是否已装；没装只提示，不中断
+3. 把代码取到 `~/Projects/dji4g-hub`（有 `git` 用 `git clone`，没有就下源码包；目录已存在则直接复用，不覆盖）
+4. 写入 LaunchAgent `io.github.colinjasonlee.dji4g-hub`：登录即启动、异常退出自动拉起
+5. 有 `swiftc` 就顺手编译菜单栏 App 到 `~/Applications/DJI 4G Hub.app`
+6. 打开面板
 
 参数：`--no-app` 跳过 App，`--no-open` 不自动开浏览器。
 
@@ -173,7 +174,7 @@ open "$HOME/Applications/DJI 4G Hub.app"
 
 ## 接口
 
-`hubd` 只暴露四个端点，全部绑定在回环地址。
+`hubd` 只暴露四个接口（外加一个静态 favicon），全部绑定在回环地址。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -181,6 +182,8 @@ open "$HOME/Applications/DJI 4G Hub.app"
 | `GET` | `/api/status` | 一次性快照（JSON） |
 | `GET` | `/api/stream` | SSE，`event: tick`，状态变化时推送 |
 | `POST` | `/api/action` | `{"action":"pause"｜"resume"｜"reconnect"｜"probe"}` |
+
+另有预留的 `usb_reset`，当前只返回「需要管理员授权」的提示，面板不暴露这个入口。
 
 ---
 
@@ -190,10 +193,11 @@ open "$HOME/Applications/DJI 4G Hub.app"
 | --- | --- |
 | 状态 / 信号 | `/var/run/dji-cellular-dongle-mac/status.json` |
 | 地址 / 对端 / MTU | `ifconfig ppp0` |
-| 默认路由 | `route -n get default` |
+| 默认路由 | `netstat -rn -f inet` |
+| 系统代理 | `scutil --proxy` |
 | 字节计数 | `netstat -ibn` |
 | DNS | `scutil --dns` |
-| 出口 IP | `curl --interface ppp0 https://myip.ipip.net` |
+| 出口 IP | `curl --interface ppp0 https://myip.ipip.net`（失败时用 Cloudflare 取 IP，再补归属地） |
 | 运营商 | `AT+COPS?`（模块空闲窗口）或出口 IP 归属地 |
 
 ---
@@ -204,7 +208,7 @@ open "$HOME/Applications/DJI 4G Hub.app"
 
 - **不申请 root，不需要密码**（底层拨号由上游守护进程负责）
 - **不写 USB 配置、不刷固件、不改系统网络服务**
-- **只监听 `127.0.0.1`**，数据不出本机，局域网也访问不到
+- **只监听 `127.0.0.1`**：面板不对外开端口；除经 `ppp0` 查出口 IP 外不发外部请求，局域网访问不到
 - **唯一会中断链路的操作**，是你亲手点的「暂停」和「重新拨号」
 - **不在 UI 里假装解决问题**：4G 下系统代理不生效、DNS 污染这些真实存在的限制，面板如实说明，不画一个假的「已修复」
 
@@ -227,7 +231,7 @@ dji4g-hub
 ├── install.sh           一键安装（curl | bash）
 ├── dji4g-hub            启停与 LaunchAgent 安装（start / stop / status / open / install / uninstall）
 ├── hubd                 Python 3 控制面（777 行，标准库，无依赖）
-├── web/index.html       单页面板（1 514 行，内联 CSS/JS）
+├── web/index.html       单页面板（1 509 行，内联 CSS/JS）
 ├── app/                 菜单栏 App（Swift / AppKit，137 行，只显示状态）
 │   ├── Sources/main.swift
 │   ├── Info.plist

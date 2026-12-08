@@ -74,6 +74,8 @@ wait_ready() {
 # 写入 LaunchAgent：登录即启动、异常退出自动拉起。
 # 用 python3 写 plist，路径里有空格或 & 也不会把 XML 弄坏。
 install_service() {
+  # 重复安装时先卸下旧的实例，否则它自己占着端口，会被下面的检查误判成“别人占用”
+  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
   if alive; then stop >/dev/null 2>&1; fi
   if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "端口 $PORT 已被别的进程占用，先处理它再安装。" >&2
@@ -99,7 +101,6 @@ with open(path, "wb") as f:
     plistlib.dump(data, f)
 PY
 
-  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
   if ! launchctl bootstrap "$DOMAIN" "$PLIST" >/dev/null 2>&1; then
     echo "launchctl bootstrap 失败，检查 $PLIST" >&2
     return 1

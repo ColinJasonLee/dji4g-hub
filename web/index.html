@@ -677,7 +677,7 @@
 
   <main>
     <header class="topbar">
-      <button type="button" class="tb-toggle" id="sideToggle" title="显示或隐藏边栏（⌘⌥S）" aria-label="显示或隐藏边栏">
+      <button type="button" class="tb-toggle" id="sideToggle" title="显示或隐藏边栏" aria-label="显示或隐藏边栏">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9.2 4.5v15"/></svg>
       </button>
       <div class="tb-title">
@@ -1481,11 +1481,6 @@
   const sideBtn = document.getElementById("sideToggle");
   if (sideBtn) sideBtn.addEventListener("click", () => setSidebar(document.documentElement.classList.contains("side-hidden"), true));
   window.__toggleSidebar = () => setSidebar(document.documentElement.classList.contains("side-hidden"), true);
-
-  /* 原生菜单：⌘⌥S / ⌘, */
-  try {
-    window.webkit.messageHandlers.theme.postMessage(JSON.stringify({ ready: true }));
-  } catch (e) {}
 
   window.addEventListener("resize", () => { if (data) drawChart(data.series); });
 
