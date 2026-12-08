@@ -50,7 +50,7 @@ fi
 
 step "取回代码"
 if [ -f "$DIR/hubd" ] && [ -f "$DIR/web/index.html" ]; then
-  note "已存在：$DIR（直接使用，不覆盖）"
+  note "已存在：${DIR}（直接使用，不覆盖）"
 else
   mkdir -p "$(dirname "$DIR")"
   if command -v git >/dev/null 2>&1; then

@@ -127,7 +127,7 @@ status() {
   if alive; then
     echo "运行中 · pid $(cat "$PIDF") · $URL"
   elif launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-    echo "运行中 · launchd（$LABEL）· $URL"
+    echo "运行中 · launchd（${LABEL}）· $URL"
   elif lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "运行中 · 端口 ${PORT}（由其它进程托管）· $URL"
   else
